@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+import json
+import socket
+import sys
+import argparse
+import ssl
+import traceback
+# have to make an algorithm that goes through the wordlist and guesses words
+# with possible 2s from a to z from first position to last
+# do we automate all the levels of the problem like username
+# read the start id and store it in a string
+# read the last array in the marks spot for a retry and look for 2
+# read the flag spot for a bye message
+# catch errors
+# just print the secret_flag
+
+# loads words from the wordlist
+def load_wordlist(filename):
+    try:
+        result = []
+        with open(filename, 'r') as f:
+            for word in f:
+                result.append(word.strip())
+        return result
+    except Exception as ex:
+        raise
+
+# my wordle solver class
+class Wordle:
+    # initializes a wordle solver
+    def __init__(self, hostname, port, tls, uname):
+        self.hostname = hostname
+        self.port = port
+        self.tls = tls
+        self.socket = None
+        self.gameID = None
+        self.username = uname
+        self.wordlist = load_wordlist('words')
+        self.zeros = set()
+        self.confirmed = {}
+
+    # connects the wordle solver to tsl if given in parameters
+    def tlsConnect(self): # fix
+        base = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        if self.tls:
+            sssl = ssl.create_default_context()
+            sssl.check_hostname = False
+            sssl.verify_mode = ssl.CERT_NONE
+            self.socket = sssl.wrap_socket(base, server_hostname=self.hostname)
+        else:
+            self.socket = base
+        self.socket.connect((self.hostname, self.port))
+
+    # sends a message to the wordle application in ascii
+    def sendMessage(self, msg):
+        msg = json.dumps(msg) + '\n'
+        self.socket.sendall(msg.encode('ascii'))
+
+    # receives a message from the wordle application in ascii
+    def receiveMessage(self):
+        buff = b''
+        while b'\n' not in buff:
+            chunk = self.socket.recv(2000)
+            if not chunk:
+                raise ConnectionError("connect error")
+            buff += chunk
+        line, _ = buff.split(b'\n', 1) # throws away the ending (post \n)
+        return json.loads(line.decode('ascii'))
+
+    # updates the zeros to my dictionary of letters not in the final word
+    def updateZeros(self, prev):
+        word = prev['word']
+        mark = prev['marks']
+        for i in range(5):
+            if mark[i] == 0:
+                letter = word[i]
+                marked = [j for j in range(5) if word[j] == letter and mark[j] > 0]
+                if letter not in self.zeros and len(marked) == 0:
+                    self.zeros.add(letter) # use this array for not using these prospect letters
+
+    # updates the twos to my dictionary of letters in the right spot of the final word
+    def updateConfirm(self, prev):
+        word = prev['word']
+        mark = prev['marks']
+        for i in range(5):
+            if mark[i] == 2:
+                self.confirmed[i] = word[i]
+
+    # filters the possible guesses that would make sense and get me closer to the word
+    def filter(self, prevGuess):
+        filtered = self.wordlist.copy()
+        filtered = [w for w in filtered if not any(letter in self.zeros for letter in w)]
+        filtered = [w for w in filtered if all(w[pos] == letter for pos, letter in self.confirmed.items())]
+        matches = []
+        for possible in filtered:
+            if self.isValid(possible, prevGuess):
+                matches.append(possible)
+        if matches:
+            return matches[0]
+        return self.wordlist[0]
+
+    # checks if a possible guess is a valid guess from all previous data from guesses
+    def isValid(self, possible, guesses):
+        for guessing in guesses:
+            word = guessing["word"]
+            marky = guessing["marks"]
+            for i in range(5):
+                letter = word[i]
+                mark = marky[i]
+
+                if mark == 2: # should this be !=
+                    if possible[i] != letter:
+                        return False
+                elif mark == 1:
+                    if possible[i] == letter or letter not in possible:
+                        return False
+                elif mark == 0:
+                    count = sum(1 for j in range(5) if word[j] == letter and marky[j] > 0)
+                    countPossible = possible.count(letter)
+                    if count != countPossible:
+                        return False
+        return True
+
+    # closes the socket
+    def close(self):
+        if self.socket:
+            self.socket.close()
+
+    # chooses the next guess
+    def choose(self, prev):
+        if not prev:
+            return 'aegis'
+        prevGuess = prev[-1]
+        self.updateZeros(prevGuess)
+        self.updateConfirm(prevGuess)
+        return self.filter(prev)
+
+    # plays the wordle game
+    def play(self):
+        self.zeros = set()
+        self.confirmed = {}
+        self.sendMessage({"type": "hello", "northeastern_username": self.username})
+        response = self.receiveMessage()
+        if response["type"] != "start":
+            raise ValueError("should been start but was '{response['type']}'")
+        self.gameID = response["id"]
+        guesses = []
+        while True:
+            # should be last guess
+            word = self.choose(guesses)
+            self.sendMessage({"type": "guess", "id": self.gameID, "word": word})
+            respond = self.receiveMessage()
+
+            if respond["type"] == "bye":
+                return respond["flag"]
+            elif respond["type"] == "retry":
+                guesses = respond["guesses"]
+            elif respond["type"] == "error":
+                print(respond)
+                raise ValueError("unexpected response")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Wordle client")
+    parser.add_argument('-p', '--port', type=int, help='Server port')
+    parser.add_argument('-s', '--tls', action='store_true', help='Use TLS encryption')
+    parser.add_argument('hostname', help='Server hostname')
+    parser.add_argument('username', help='Northeastern username')
+    args = parser.parse_args()
+    if args.port:
+        port = args.port
+    elif args.tls:
+        port = 27994
+    else: # might have to add
+        port = 27993
+
+    wordle = Wordle(args.hostname, port, args.tls, args.username) # port, eventually, and tls
+    #wordle2 = Wordle(args.hostname, port, args.tls, "radimer.s") helped get flags
+    try:
+
+        wordle.tlsConnect() # connect?
+        flag = wordle.play()
+        print(flag)
+
+    except Exception as ex:
+        sys.exit(1)
+    finally:
+        wordle.close()
+
+if __name__ == '__main__':
+    main()
